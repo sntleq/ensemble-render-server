@@ -52,6 +52,10 @@ function setupApp({ remotionBundleUrl }: { remotionBundleUrl: string }) {
     express.static(rendersDir, {
       setHeaders: (res, filePath) => {
         const ext = path.extname(filePath);
+        if (ext.toLowerCase() === ".gif" && path.basename(filePath).startsWith("gif-")) {
+          res.setHeader("Access-Control-Allow-Origin", "*");
+          return;
+        }
         const jobId = path.basename(filePath, ext);
         const job = queue.jobs.get(jobId);
         const projectName =
@@ -118,7 +122,7 @@ function setupApp({ remotionBundleUrl }: { remotionBundleUrl: string }) {
       lambdaQueue.getActiveJobForUser(userId);
     if (existing) {
       res.status(409).json({
-        message: "You already have an export in progress or ready for download.",
+        message: "You already have an export in progress.",
         jobId: existing.jobId,
         status: existing.job.status,
       });
@@ -258,10 +262,16 @@ function setupApp({ remotionBundleUrl }: { remotionBundleUrl: string }) {
       return;
     }
 
+    let cancelled = false;
+    res.on("close", () => {
+      if (!res.writableEnded) cancelled = true;
+    });
+
     try {
-      const result = await renderThumbnail(parsed.data, outKey);
-      res.json(result);
+      const result = await renderThumbnail(parsed.data, outKey, () => cancelled);
+      if (!cancelled) res.json(result);
     } catch (error) {
+      if (cancelled) return;
       console.error("Thumbnail render failed:", error);
       res.status(502).json({ message: "Thumbnail render failed" });
     }

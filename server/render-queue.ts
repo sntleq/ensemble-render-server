@@ -260,9 +260,8 @@ export const makeRenderQueue = ({
     return { position: index + 1, total: pendingJobIds.length };
   };
 
-  // "Active" = still holds the user's one-export-at-a-time slot: queued,
-  // rendering, or completed but not yet downloaded (download deletes the
-  // job). Failed jobs don't block - the user needs to be able to retry.
+  // "Active" = still holds the user's one-export-at-a-time slot: queued or
+  // rendering. Completed and failed jobs do not block starting a new export.
   const getActiveJobForUser = (
     userId: string,
   ): { jobId: string; job: JobState } | null => {
@@ -270,8 +269,7 @@ export const makeRenderQueue = ({
       if (job.userId !== userId) continue;
       if (
         job.status === "queued" ||
-        job.status === "in-progress" ||
-        job.status === "completed"
+        job.status === "in-progress"
       ) {
         return { jobId, job };
       }

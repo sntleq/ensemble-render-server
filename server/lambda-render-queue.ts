@@ -83,6 +83,7 @@ const getLane = (data: JobData): Lane =>
     : "proBusiness";
 
 const DOWNLOAD_GRACE_MS = 10 * 60 * 1000;
+const RENDER_TTL_MS = 1000 * 60 * 60 * 3; // render expiry: 3 hrs
 
 export const makeLambdaRenderQueue = (lambdaCapacity: LambdaCapacity) => {
   const missing = [
@@ -207,9 +208,8 @@ export const makeLambdaRenderQueue = (lambdaCapacity: LambdaCapacity) => {
     return { position: index + 1, total: laneJobIds.length };
   };
 
-  // "Active" = still holds the user's one-export-at-a-time slot: queued,
-  // rendering, or completed but not yet downloaded (download deletes the
-  // job). Failed jobs don't block - the user needs to be able to retry.
+  // "Active" = still holds the user's one-export-at-a-time slot: queued or
+  // rendering. Completed and failed jobs do not block starting a new export.
   const getActiveJobForUser = (
     userId: string,
   ): { jobId: string; job: JobState } | null => {
@@ -217,13 +217,26 @@ export const makeLambdaRenderQueue = (lambdaCapacity: LambdaCapacity) => {
       if (job.userId !== userId) continue;
       if (
         job.status === "queued" ||
-        job.status === "in-progress" ||
-        job.status === "completed"
+        job.status === "in-progress"
       ) {
         return { jobId, job };
       }
     }
     return null;
+  };
+
+  const scheduleCompletedCleanup = (jobId: string, key: string) => {
+    const timer = setTimeout(() => {
+      const current = jobs.get(jobId);
+      if (!current || current.status !== "completed") return;
+      jobs.delete(jobId);
+      s3.send(
+        new DeleteObjectCommand({ Bucket: bucketName, Key: key }),
+      ).catch((error) =>
+        console.error(`Failed to delete expired S3 object for job ${jobId}:`, error),
+      );
+    }, RENDER_TTL_MS);
+    timer.unref();
   };
 
   const startMediaRender = async (
@@ -366,6 +379,7 @@ export const makeLambdaRenderQueue = (lambdaCapacity: LambdaCapacity) => {
       userId: userId,
       createdAt: createdAt,
     });
+    scheduleCompletedCleanup(jobId, outKey);
   };
 
   const pollUntilDone = async (
@@ -431,6 +445,7 @@ export const makeLambdaRenderQueue = (lambdaCapacity: LambdaCapacity) => {
           userId: userId,
           createdAt: createdAt,
         });
+        scheduleCompletedCleanup(jobId, outKey);
         return;
       }
 

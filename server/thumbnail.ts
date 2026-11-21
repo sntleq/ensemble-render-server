@@ -41,6 +41,7 @@ const release = (): void => {
 export async function renderThumbnail(
   data: VideoEditorSchemaProps,
   outKey: string,
+  isCancelled: () => boolean = () => false,
 ): Promise<{ key: string; sizeBytes: number }> {
   const missing = [
     ["REMOTION_AWS_REGION", REMOTION_AWS_REGION],
@@ -55,6 +56,10 @@ export async function renderThumbnail(
   }
 
   await acquire();
+  if (isCancelled()) {
+    release();
+    throw new Error("Thumbnail request cancelled");
+  }
   const s3 = new S3Client({
     region: REMOTION_AWS_REGION as string,
     credentials: {
@@ -74,7 +79,10 @@ export async function renderThumbnail(
       0,
       Math.round(((data.currentTime ?? 0) / 1000) * data.fps),
     );
-    const inputProps = await gifs.prepare(data, () => false);
+    const inputProps = await gifs.prepare(data, isCancelled);
+    if (isCancelled()) {
+      throw new Error("Thumbnail request cancelled");
+    }
 
     const result = await renderStillOnLambda({
       region: REMOTION_AWS_REGION as LambdaRegion,

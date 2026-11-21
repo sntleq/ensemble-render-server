@@ -1,53 +1,34 @@
-import { createHash, randomUUID } from "node:crypto";
-import { execFile } from "node:child_process";
-import { createReadStream, createWriteStream, existsSync } from "node:fs";
-import { copyFile, mkdir, mkdtemp, readdir, rm, stat } from "node:fs/promises";
-import { createRequire } from "node:module";
-import { tmpdir } from "node:os";
+import { randomUUID } from "node:crypto";
+import { mkdir, rm, writeFile } from "node:fs/promises";
+import https from "node:https";
 import path from "node:path";
-import { pipeline } from "node:stream/promises";
-import { promisify } from "node:util";
 import { DeleteObjectCommand, GetObjectCommand, PutObjectCommand, type S3Client } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
-import { isGifSource, type PreparedGif } from "../remotion/prepared-gif";
+import { isGifSource } from "../remotion/prepared-gif";
 import { renderDownloadUrl } from "./auth";
 import type { RenderJobData } from "./portfolio-render";
 
-const exec = promisify(execFile);
-const require = createRequire(import.meta.url);
 type Destination = { directory: string; port: number } | { s3: S3Client; bucket: string };
 
-// Resolve ffmpeg/ffprobe from env, Remotion's bundled compositor package, or PATH.
-function resolveMediaBinary(name: "ffmpeg" | "ffprobe"): string {
-  const envPath = name === "ffmpeg" ? process.env.FFMPEG_PATH : process.env.FFPROBE_PATH;
-  if (envPath) return envPath;
-  const exe = process.platform === "win32" ? `${name}.exe` : name;
-  const compositorPackages = [
-    process.platform === "win32"
-      ? "@remotion/compositor-win32-x64-msvc"
-      : process.platform === "darwin"
-        ? (process.arch === "arm64" ? "@remotion/compositor-darwin-arm64" : "@remotion/compositor-darwin-x64")
-        : (process.arch === "arm64" ? "@remotion/compositor-linux-arm64-gnu" : "@remotion/compositor-linux-x64-gnu"),
-    ...(process.platform === "linux"
-      ? [process.arch === "arm64" ? "@remotion/compositor-linux-arm64-musl" : "@remotion/compositor-linux-x64-musl"]
-      : []),
-  ];
-  for (const pkg of compositorPackages) {
-    try {
-      const candidate = path.join(path.dirname(require.resolve(`${pkg}/package.json`)), exe);
-      if (existsSync(candidate)) return candidate;
-    } catch { /* try next package */ }
-  }
-  return name;
+const DOWNLOAD_IDLE_TIMEOUT_MS = 30_000;
+const DOWNLOAD_MAX_ATTEMPTS = 3;
+const MAX_GIF_BYTES = 128 * 1024 * 1024;
+const S3_CACHE_TTL_MS = 15 * 60 * 1000;
+
+interface CachedS3Gif {
+  bucket: string;
+  key: string;
+  s3: S3Client;
+  refs: number;
+  cleanupTimer: ReturnType<typeof setTimeout> | null;
 }
 
-const FFMPEG_BIN = resolveMediaBinary("ffmpeg");
-const FFPROBE_BIN = resolveMediaBinary("ffprobe");
+const s3GifCache = new Map<string, CachedS3Gif>();
+const inFlightS3Gifs = new Map<string, Promise<CachedS3Gif>>();
 
-// Remotion's IAM user (`remotion-user`) always has PutObject/GetObject/DeleteObject
-// on the remotionlambda-* site bucket, whereas OUTPUT_BUCKET_NAME may only grant
-// write access to the Lambda execution role. Upload temporary prepared GIF proxies
-// to the site bucket derived from REMOTION_LAMBDA_SERVE_URL when available.
+// Remotion's IAM user (`remotion-user`) has PutObject/GetObject/DeleteObject
+// on the remotionlambda-* site bucket, which is also same-origin with the
+// Lambda render bundle so @remotion/gif's fetch() needs no cross-origin CORS.
 export function gifPrepBucketName(serveUrl: string | undefined, fallbackBucket: string): string {
   if (serveUrl && URL.canParse(serveUrl)) {
     const url = new URL(serveUrl);
@@ -81,149 +62,253 @@ function collectSources(data: RenderJobData) {
   return sources;
 }
 
-// Fetch only inline data or media from the project's storage providers on the server.
-// Other URLs retain their existing browser-side GIF path.
-function canDownload(src: string) {
-  if (/^data:image\/gif[;,]/i.test(src)) return true;
+// Only direct S3 GIF URLs from another bucket (e.g. licensed originals on
+// ensemble-storage without CORS for remotionlambda-*) need a same-origin copy.
+// CloudFront proxies already allow CORS and data URLs are inline.
+function needsCorsMirror(src: string, targetBucket?: string): boolean {
+  if (/^data:image\/gif[;,]/i.test(src)) return false;
   const url = URL.canParse(src) ? new URL(src) : null;
   if (!url || url.protocol !== "https:" || url.username || url.password || url.port) return false;
-  const cdn = process.env.CLOUDFRONT_DOMAIN;
-  return /(?:^|\.)s3(?:[.-][a-z0-9-]+)*\.amazonaws\.com$/.test(url.hostname)
-    || url.hostname.endsWith(".cloudfront.net") || (!!cdn && URL.canParse(cdn) && url.origin === new URL(cdn).origin);
+  if (!/(?:^|\.)s3(?:[.-][a-z0-9-]+)*\.amazonaws\.com$/i.test(url.hostname)) return false;
+  if (targetBucket && gifPrepBucketName(src, "") === targetBucket) return false;
+  return true;
 }
 
-async function download(src: string, file: string) {
-  const response = await fetch(src, { redirect: "error", signal: AbortSignal.timeout(120_000) });
-  if (!response.ok || !response.body) throw new Error("GIF download failed");
-  const hash = createHash("sha256");
-  let size = 0;
-  const reader = response.body.getReader();
-  await pipeline(async function* () {
-    try {
-      while (true) {
-        const { done, value: chunk } = await reader.read();
-        if (done) break;
-        size += chunk.length;
-        if (size > 128 * 1024 * 1024) throw new Error("GIF exceeds preparation size");
-        hash.update(chunk);
-        yield chunk;
+function stableSourceKey(src: string): string {
+  const url = new URL(src);
+  return `${url.origin}${url.pathname}`;
+}
+
+function downloadBufferOnce(src: string, family?: 4): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const fail = (error: Error) => {
+      if (settled) return;
+      settled = true;
+      req.destroy();
+      reject(error);
+    };
+
+    const req = https.get(src, { ...(family ? { family } : {}), timeout: DOWNLOAD_IDLE_TIMEOUT_MS }, (res) => {
+      const status = res.statusCode ?? 0;
+      if (status >= 300 && status < 400) {
+        res.resume();
+        fail(new Error(`GIF download redirected (${status})`));
+        return;
       }
-    } finally {
-      await reader.cancel().catch(() => {});
-    }
-  }, createWriteStream(file));
-  return hash.digest("hex");
+      if (status < 200 || status >= 300) {
+        res.resume();
+        fail(new Error(`GIF download failed (${status})`));
+        return;
+      }
+
+      const chunks: Buffer[] = [];
+      let size = 0;
+
+      res.setTimeout(DOWNLOAD_IDLE_TIMEOUT_MS, () => {
+        fail(new Error(`GIF download stalled for ${DOWNLOAD_IDLE_TIMEOUT_MS / 1000}s`));
+      });
+      res.on("error", (err) => fail(err));
+      res.on("data", (chunk: Buffer) => {
+        size += chunk.length;
+        if (size > MAX_GIF_BYTES) {
+          res.destroy();
+          fail(new Error("GIF exceeds preparation size"));
+          return;
+        }
+        chunks.push(chunk);
+      });
+      res.on("end", () => {
+        if (settled) return;
+        settled = true;
+        resolve(Buffer.concat(chunks, size));
+      });
+    });
+
+    req.on("timeout", () => {
+      fail(new Error(`GIF download connection timed out after ${DOWNLOAD_IDLE_TIMEOUT_MS / 1000}s`));
+    });
+    req.on("error", (err) => fail(err));
+  });
 }
 
-async function convert(input: string, output: string) {
-  // One frame per GIF image. The separate delay table preserves centisecond
-  // timing even when a loop doesn't span a whole number of composition frames.
-  const inputOptions = ["-v", "error", "-protocol_whitelist", "file", "-f", "gif", "-ignore_loop", "1", "-min_delay", "1"];
-  const { stdout } = await exec(FFPROBE_BIN, [...inputOptions, "-show_entries", "packet=duration_time",
-    "-of", "csv=p=0", input], { timeout: 60_000, maxBuffer: 4 * 1024 * 1024 });
-  const lines = stdout.trim().split(/\r?\n/).filter((line) => line.trim().length > 0);
-  const frameDurationsMs = (lines.length ? lines : ["0.1"]).map((line) => {
-    const raw = line.split(",")[0]?.trim() ?? "";
-    const parsed = Math.round(Number(raw) * 1000);
-    // Match browser GIF behavior: missing, N/A, or zero frame delays default to 100ms
-    // instead of failing preparation and falling back to a CORS-blocked S3 fetch.
-    return Number.isFinite(parsed) && parsed > 0 ? parsed : 100;
-  });
-
-  // Extract raw GIF frames to a temporary PNG sequence and re-encode at 25fps
-  // without -vf settb/setpts, since Remotion's bundled FFmpeg builds strip
-  // those filters out.
-  const framesDir = path.join(path.dirname(output), `frames-${randomUUID()}`);
-  await mkdir(framesDir, { recursive: true });
-  try {
-    const framePattern = path.join(framesDir, "frame_%06d.png");
-    await exec(FFMPEG_BIN, [
-      "-nostdin", ...inputOptions, "-i", input,
-      "-fps_mode", "passthrough", framePattern,
-    ], { timeout: 120_000 });
-
-    const extractedCount = (await readdir(framesDir)).filter((name) => name.endsWith(".png")).length;
-    if (extractedCount === 0) throw new Error("GIF produced no video frames");
-
-    await exec(FFMPEG_BIN, [
-      "-nostdin", "-v", "error", "-framerate", "25", "-i", framePattern,
-      "-an", "-c:v", "prores_ks", "-profile:v", "4444", "-pix_fmt", "yuva444p10le",
-      "-threads", "2", "-movflags", "+faststart", "-y", output,
-    ], { timeout: 180_000 });
-
-    let endMs = 0;
-    const endsMs: number[] = [];
-    for (let i = 0; i < extractedCount; i++) {
-      endMs += frameDurationsMs[i] ?? frameDurationsMs[frameDurationsMs.length - 1] ?? 100;
-      endsMs.push(endMs);
+async function downloadBuffer(src: string): Promise<Buffer> {
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= DOWNLOAD_MAX_ATTEMPTS; attempt++) {
+    try {
+      return await downloadBufferOnce(src, attempt < DOWNLOAD_MAX_ATTEMPTS ? 4 : undefined);
+    } catch (error) {
+      lastError = error;
+      const msg = error instanceof Error ? error.message : String(error);
+      if (/\(4\d\d\)|redirected|exceeds preparation size/i.test(msg)) throw error;
+      if (attempt < DOWNLOAD_MAX_ATTEMPTS) {
+        await new Promise((r) => setTimeout(r, attempt * 750));
+      }
     }
-    return endsMs;
-  } finally {
-    await rm(framesDir, { recursive: true, force: true });
   }
+  throw lastError;
+}
+
+function retainCachedS3Gif(cacheKey: string, entry: CachedS3Gif): () => Promise<void> {
+  if (entry.cleanupTimer) {
+    clearTimeout(entry.cleanupTimer);
+    entry.cleanupTimer = null;
+  }
+  entry.refs += 1;
+  let released = false;
+  return async () => {
+    if (released) return;
+    released = true;
+    entry.refs = Math.max(0, entry.refs - 1);
+    if (entry.refs === 0 && s3GifCache.get(cacheKey) === entry) {
+      entry.cleanupTimer = setTimeout(() => {
+        if (entry.refs > 0 || s3GifCache.get(cacheKey) !== entry) return;
+        s3GifCache.delete(cacheKey);
+        void entry.s3.send(new DeleteObjectCommand({ Bucket: entry.bucket, Key: entry.key })).catch(() => {
+          console.warn("Could not remove mirrored GIF.");
+        });
+      }, S3_CACHE_TTL_MS);
+      entry.cleanupTimer.unref();
+    }
+  };
+}
+
+function rewriteGifSources(data: RenderJobData, replacements: Map<string, string>): RenderJobData {
+  if (!replacements.size) return data;
+  const rewriteItems = (items: RenderJobData["trackItemsMap"], nested: boolean): RenderJobData["trackItemsMap"] => {
+    let changed = false;
+    const next: RenderJobData["trackItemsMap"] = {};
+    for (const [id, item] of Object.entries(items)) {
+      if (!item) {
+        next[id] = item;
+        continue;
+      }
+      const src = item.details?.src;
+      const replacement = item.type === "image" && typeof src === "string" ? replacements.get(src) : undefined;
+      if (replacement) {
+        next[id] = { ...item, details: { ...item.details, src: replacement } };
+        changed = true;
+        continue;
+      }
+      const content = item.details?.content;
+      if (!nested && item.type === "scene" && content?.trackItemsMap) {
+        const nextNested = rewriteItems(content.trackItemsMap, true);
+        if (nextNested !== content.trackItemsMap) {
+          next[id] = {
+            ...item,
+            details: {
+              ...item.details,
+              content: { ...content, trackItemsMap: nextNested },
+            },
+          };
+          changed = true;
+          continue;
+        }
+      }
+      next[id] = item;
+    }
+    return changed ? next : items;
+  };
+
+  const nextTrackItemsMap = rewriteItems(data.trackItemsMap, false);
+  return nextTrackItemsMap === data.trackItemsMap ? data : { ...data, trackItemsMap: nextTrackItemsMap };
 }
 
 export function createGifPreparation(destination: Destination) {
   const release: Array<() => Promise<unknown>> = [];
 
-  async function publish(file: string) {
-    const name = `gif-${randomUUID()}.mov`;
-    if ("directory" in destination) {
-      await mkdir(destination.directory, { recursive: true });
-      const output = path.join(destination.directory, name);
-      release.push(() => rm(output, { force: true }));
-      await copyFile(file, output);
-      return renderDownloadUrl(`http://127.0.0.1:${destination.port}`, name);
+  async function mirrorToS3(
+    src: string,
+    s3: S3Client,
+    bucket: string,
+    cancelled: () => boolean,
+  ): Promise<string> {
+    const cacheKey = `${bucket}:${stableSourceKey(src)}`;
+    const cached = s3GifCache.get(cacheKey);
+    if (cached) {
+      release.push(retainCachedS3Gif(cacheKey, cached));
+      return getSignedUrl(
+        s3,
+        new GetObjectCommand({ Bucket: cached.bucket, Key: cached.key }),
+        { expiresIn: 10800 },
+      );
     }
-    const object = { Bucket: destination.bucket, Key: `renders/${name}` };
-    release.push(() => destination.s3.send(new DeleteObjectCommand(object)));
-    const body = createReadStream(file);
-    try {
-      await destination.s3.send(new PutObjectCommand({ ...object, Body: body,
-        ContentLength: (await stat(file)).size, ContentType: "video/quicktime" }));
-    } finally {
-      body.destroy();
+
+    let pending = inFlightS3Gifs.get(cacheKey);
+    if (!pending) {
+      pending = (async () => {
+        let stage = "download";
+        try {
+          const bytes = await downloadBuffer(src);
+          stage = "upload";
+          const key = `renders/gif-${randomUUID()}.gif`;
+          await s3.send(new PutObjectCommand({
+            Bucket: bucket,
+            Key: key,
+            Body: bytes,
+            ContentLength: bytes.length,
+            ContentType: "image/gif",
+          }));
+          const entry: CachedS3Gif = { bucket, key, s3, refs: 0, cleanupTimer: null };
+          s3GifCache.set(cacheKey, entry);
+          return entry;
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          throw new Error(`[${stage}] ${message}`);
+        }
+      })();
+      inFlightS3Gifs.set(cacheKey, pending);
+      pending.finally(() => {
+        if (inFlightS3Gifs.get(cacheKey) === pending) inFlightS3Gifs.delete(cacheKey);
+      }).catch(() => {});
     }
-    return getSignedUrl(destination.s3, new GetObjectCommand(object), { expiresIn: 10800 });
+
+    const entry = await pending;
+    if (cancelled()) throw new Error("GIF mirroring cancelled");
+    release.push(retainCachedS3Gif(cacheKey, entry));
+    return getSignedUrl(
+      s3,
+      new GetObjectCommand({ Bucket: entry.bucket, Key: entry.key }),
+      { expiresIn: 10800 },
+    );
+  }
+
+  async function mirrorToLocal(src: string, directory: string, port: number): Promise<string> {
+    const bytes = await downloadBuffer(src);
+    await mkdir(directory, { recursive: true });
+    const name = `gif-${randomUUID()}.gif`;
+    const output = path.join(directory, name);
+    release.push(() => rm(output, { force: true }));
+    await writeFile(output, bytes);
+    return renderDownloadUrl(`http://127.0.0.1:${port}`, name);
   }
 
   return {
     async prepare(data: RenderJobData, cancelled: () => boolean) {
-      const sources = [...collectSources(data)].filter(canDownload);
+      const targetBucket = "s3" in destination ? destination.bucket : undefined;
+      const sources = [...collectSources(data)].filter((src) => needsCorsMirror(src, targetBucket));
       if (!sources.length) return data;
-      const directory = await mkdtemp(path.join(tmpdir(), "ensemble-gif-"));
-      const preparedGifs: Record<string, PreparedGif> = {};
-      const byDigest = new Map<string, PreparedGif>();
-      const input = path.join(directory, "source.gif");
-      const output = path.join(directory, "prepared.mov");
-      try {
-        for (const src of sources) {
-          if (cancelled()) break;
-          try {
-            const digest = await download(src, input);
-            let gif = byDigest.get(digest);
-            if (!gif) {
-              const endsMs = await convert(input, output);
-              if (cancelled()) break;
-              gif = { src: await publish(output), endsMs };
-              byDigest.set(digest, gif);
-            }
-            preparedGifs[src] = gif;
-          } catch (error) {
-            // The original GIF remains available if the host cannot prepare a proxy.
-            console.warn(
-              "GIF preparation failed; using the original GIF.",
-              error instanceof Error ? error.message : String(error),
-            );
-          }
+
+      const replacements = new Map<string, string>();
+      for (const src of sources) {
+        if (cancelled()) break;
+        try {
+          const mirrored = "s3" in destination
+            ? await mirrorToS3(src, destination.s3, destination.bucket, cancelled)
+            : await mirrorToLocal(src, destination.directory, destination.port);
+          replacements.set(src, mirrored);
+        } catch (error) {
+          console.warn(
+            "GIF mirroring failed; using the original GIF.",
+            error instanceof Error ? error.message : String(error),
+          );
         }
-      } finally {
-        await rm(directory, { recursive: true, force: true });
       }
-      return { ...data, preparedGifs };
+
+      return rewriteGifSources(data, replacements);
     },
     async dispose() {
-      await Promise.all(release.map(cleanup => cleanup().catch(() => console.warn("Could not remove prepared GIF video."))));
+      await Promise.all(release.map((cleanup) => cleanup().catch(() => console.warn("Could not remove mirrored GIF."))));
     },
   };
 }
