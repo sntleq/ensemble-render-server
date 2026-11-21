@@ -1,4 +1,4 @@
-import { createGifPreparation } from "./prepare-gifs";
+import { createGifPreparation, gifPrepBucketName } from "./prepare-gifs";
 import {
   renderMediaOnLambda,
   renderStillOnLambda,
@@ -254,7 +254,7 @@ export const makeLambdaRenderQueue = (lambdaCapacity: LambdaCapacity) => {
       cancel: () => cancelledJobIds.add(jobId),
     });
 
-    const gifs = createGifPreparation({ s3, bucket: bucketName });
+    const gifs = createGifPreparation({ s3, bucket: gifPrepBucketName(serveUrl, bucketName) });
     try {
       const inputProps = await gifs.prepare(data, () => cancelledJobIds.has(jobId));
       if (cancelledJobIds.delete(jobId)) {
@@ -323,21 +323,32 @@ export const makeLambdaRenderQueue = (lambdaCapacity: LambdaCapacity) => {
       createdAt: createdAt,
     });
 
-    await renderStillOnLambda({
-      region,
-      functionName,
-      serveUrl,
-      composition: "VideoEditor",
-      inputProps: data,
-      imageFormat,
-      frame,
-      privacy: "no-acl",
-      outName: { bucketName, key: outKey },
-      downloadBehavior: {
-        type: "download",
-        fileName: `${asciiFileName(data.projectName)}.${data.format}`,
-      },
-    });
+    const gifs = createGifPreparation({ s3, bucket: gifPrepBucketName(serveUrl, bucketName) });
+    try {
+      const inputProps = await gifs.prepare(data, () => cancelledJobIds.has(jobId));
+      if (cancelledJobIds.delete(jobId)) {
+        jobs.delete(jobId);
+        return;
+      }
+
+      await renderStillOnLambda({
+        region,
+        functionName,
+        serveUrl,
+        composition: "VideoEditor",
+        inputProps,
+        imageFormat,
+        frame,
+        privacy: "no-acl",
+        outName: { bucketName, key: outKey },
+        downloadBehavior: {
+          type: "download",
+          fileName: `${asciiFileName(data.projectName)}.${data.format}`,
+        },
+      });
+    } finally {
+      await gifs.dispose();
+    }
 
     if (cancelledJobIds.has(jobId)) {
       cancelledJobIds.delete(jobId);

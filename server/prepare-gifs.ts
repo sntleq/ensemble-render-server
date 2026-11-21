@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
-import { createReadStream, createWriteStream } from "node:fs";
-import { copyFile, mkdir, mkdtemp, rm, stat } from "node:fs/promises";
+import { createReadStream, createWriteStream, existsSync } from "node:fs";
+import { copyFile, mkdir, mkdtemp, readdir, rm, stat } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { pipeline } from "node:stream/promises";
@@ -13,7 +14,52 @@ import { renderDownloadUrl } from "./auth";
 import type { RenderJobData } from "./portfolio-render";
 
 const exec = promisify(execFile);
+const require = createRequire(import.meta.url);
 type Destination = { directory: string; port: number } | { s3: S3Client; bucket: string };
+
+// Resolve ffmpeg/ffprobe from env, Remotion's bundled compositor package, or PATH.
+function resolveMediaBinary(name: "ffmpeg" | "ffprobe"): string {
+  const envPath = name === "ffmpeg" ? process.env.FFMPEG_PATH : process.env.FFPROBE_PATH;
+  if (envPath) return envPath;
+  const exe = process.platform === "win32" ? `${name}.exe` : name;
+  const compositorPackages = [
+    process.platform === "win32"
+      ? "@remotion/compositor-win32-x64-msvc"
+      : process.platform === "darwin"
+        ? (process.arch === "arm64" ? "@remotion/compositor-darwin-arm64" : "@remotion/compositor-darwin-x64")
+        : (process.arch === "arm64" ? "@remotion/compositor-linux-arm64-gnu" : "@remotion/compositor-linux-x64-gnu"),
+    ...(process.platform === "linux"
+      ? [process.arch === "arm64" ? "@remotion/compositor-linux-arm64-musl" : "@remotion/compositor-linux-x64-musl"]
+      : []),
+  ];
+  for (const pkg of compositorPackages) {
+    try {
+      const candidate = path.join(path.dirname(require.resolve(`${pkg}/package.json`)), exe);
+      if (existsSync(candidate)) return candidate;
+    } catch { /* try next package */ }
+  }
+  return name;
+}
+
+const FFMPEG_BIN = resolveMediaBinary("ffmpeg");
+const FFPROBE_BIN = resolveMediaBinary("ffprobe");
+
+// Remotion's IAM user (`remotion-user`) always has PutObject/GetObject/DeleteObject
+// on the remotionlambda-* site bucket, whereas OUTPUT_BUCKET_NAME may only grant
+// write access to the Lambda execution role. Upload temporary prepared GIF proxies
+// to the site bucket derived from REMOTION_LAMBDA_SERVE_URL when available.
+export function gifPrepBucketName(serveUrl: string | undefined, fallbackBucket: string): string {
+  if (serveUrl && URL.canParse(serveUrl)) {
+    const url = new URL(serveUrl);
+    const virtualHosted = url.hostname.match(/^([^.]+)\.s3(?:[.-][a-z0-9-]+)*\.amazonaws\.com$/i);
+    if (virtualHosted?.[1]) return virtualHosted[1];
+    if (/^s3(?:[.-][a-z0-9-]+)*\.amazonaws\.com$/i.test(url.hostname)) {
+      const pathBucket = url.pathname.split("/").filter(Boolean)[0];
+      if (pathBucket) return pathBucket;
+    }
+  }
+  return fallbackBucket;
+}
 
 function collectSources(data: RenderJobData) {
   const sources = new Set<string>();
@@ -29,7 +75,9 @@ function collectSources(data: RenderJobData) {
       }
     }
   }
-  if (data.type === "video" || data.type === "image-sequence") visit(data.trackItemIds, data.trackItemsMap, false);
+  if (data.type === "video" || data.type === "image-sequence" || data.type === "image") {
+    visit(data.trackItemIds, data.trackItemsMap, false);
+  }
   return sources;
 }
 
@@ -71,19 +119,48 @@ async function convert(input: string, output: string) {
   // One frame per GIF image. The separate delay table preserves centisecond
   // timing even when a loop doesn't span a whole number of composition frames.
   const inputOptions = ["-v", "error", "-protocol_whitelist", "file", "-f", "gif", "-ignore_loop", "1", "-min_delay", "1"];
-  const { stdout } = await exec("ffprobe", [...inputOptions, "-show_entries", "packet=duration_time",
+  const { stdout } = await exec(FFPROBE_BIN, [...inputOptions, "-show_entries", "packet=duration_time",
     "-of", "csv=p=0", input], { timeout: 60_000, maxBuffer: 4 * 1024 * 1024 });
-  let endMs = 0;
-  const endsMs = stdout.trim().split(/\r?\n/).map(line => {
-    const ms = Math.round(Number(line) * 1000);
-    if (!Number.isFinite(ms) || ms <= 0) throw new Error("Invalid GIF frame duration");
-    return endMs += ms;
+  const lines = stdout.trim().split(/\r?\n/).filter((line) => line.trim().length > 0);
+  const frameDurationsMs = (lines.length ? lines : ["0.1"]).map((line) => {
+    const raw = line.split(",")[0]?.trim() ?? "";
+    const parsed = Math.round(Number(raw) * 1000);
+    // Match browser GIF behavior: missing, N/A, or zero frame delays default to 100ms
+    // instead of failing preparation and falling back to a CORS-blocked S3 fetch.
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : 100;
   });
-  await exec("ffmpeg", ["-nostdin", ...inputOptions, "-i", input, "-an",
-    "-vf", "settb=1/25,setpts=N", "-enc_time_base", "1:25", "-fps_mode", "passthrough",
-    "-c:v", "prores_ks", "-profile:v", "4444", "-pix_fmt", "yuva444p10le",
-    "-threads", "2", "-movflags", "+faststart", "-y", output], { timeout: 180_000 });
-  return endsMs;
+
+  // Extract raw GIF frames to a temporary PNG sequence and re-encode at 25fps
+  // without -vf settb/setpts, since Remotion's bundled FFmpeg builds strip
+  // those filters out.
+  const framesDir = path.join(path.dirname(output), `frames-${randomUUID()}`);
+  await mkdir(framesDir, { recursive: true });
+  try {
+    const framePattern = path.join(framesDir, "frame_%06d.png");
+    await exec(FFMPEG_BIN, [
+      "-nostdin", ...inputOptions, "-i", input,
+      "-fps_mode", "passthrough", framePattern,
+    ], { timeout: 120_000 });
+
+    const extractedCount = (await readdir(framesDir)).filter((name) => name.endsWith(".png")).length;
+    if (extractedCount === 0) throw new Error("GIF produced no video frames");
+
+    await exec(FFMPEG_BIN, [
+      "-nostdin", "-v", "error", "-framerate", "25", "-i", framePattern,
+      "-an", "-c:v", "prores_ks", "-profile:v", "4444", "-pix_fmt", "yuva444p10le",
+      "-threads", "2", "-movflags", "+faststart", "-y", output,
+    ], { timeout: 180_000 });
+
+    let endMs = 0;
+    const endsMs: number[] = [];
+    for (let i = 0; i < extractedCount; i++) {
+      endMs += frameDurationsMs[i] ?? frameDurationsMs[frameDurationsMs.length - 1] ?? 100;
+      endsMs.push(endMs);
+    }
+    return endsMs;
+  } finally {
+    await rm(framesDir, { recursive: true, force: true });
+  }
 }
 
 export function createGifPreparation(destination: Destination) {
@@ -134,7 +211,10 @@ export function createGifPreparation(destination: Destination) {
             preparedGifs[src] = gif;
           } catch (error) {
             // The original GIF remains available if the host cannot prepare a proxy.
-            console.warn("GIF preparation failed; using the original GIF.", error instanceof Error ? error.name : "Error");
+            console.warn(
+              "GIF preparation failed; using the original GIF.",
+              error instanceof Error ? error.message : String(error),
+            );
           }
         }
       } finally {

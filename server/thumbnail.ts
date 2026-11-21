@@ -1,5 +1,7 @@
+import { S3Client } from "@aws-sdk/client-s3";
 import { renderStillOnLambda } from "@remotion/lambda/client";
 import type { VideoEditorSchemaProps } from "../remotion/schema";
+import { createGifPreparation, gifPrepBucketName } from "./prepare-gifs";
 
 type LambdaRegion = Parameters<typeof renderStillOnLambda>[0]["region"];
 
@@ -53,6 +55,17 @@ export async function renderThumbnail(
   }
 
   await acquire();
+  const s3 = new S3Client({
+    region: REMOTION_AWS_REGION as string,
+    credentials: {
+      accessKeyId: process.env.REMOTION_AWS_ACCESS_KEY_ID as string,
+      secretAccessKey: process.env.REMOTION_AWS_SECRET_ACCESS_KEY as string,
+    },
+  });
+  const gifs = createGifPreparation({
+    s3,
+    bucket: gifPrepBucketName(REMOTION_LAMBDA_SERVE_URL, OUTPUT_BUCKET_NAME as string),
+  });
   try {
     const shorterDimension = Math.min(data.size.width, data.size.height);
     // never upscale a composition that's already smaller than the target
@@ -61,13 +74,14 @@ export async function renderThumbnail(
       0,
       Math.round(((data.currentTime ?? 0) / 1000) * data.fps),
     );
+    const inputProps = await gifs.prepare(data, () => false);
 
     const result = await renderStillOnLambda({
       region: REMOTION_AWS_REGION as LambdaRegion,
       functionName: REMOTION_LAMBDA_FUNCTION_NAME as string,
       serveUrl: REMOTION_LAMBDA_SERVE_URL as string,
       composition: "VideoEditor",
-      inputProps: data,
+      inputProps,
       imageFormat: "jpeg",
       jpegQuality: JPEG_QUALITY,
       scale,
@@ -79,6 +93,7 @@ export async function renderThumbnail(
 
     return { key: outKey, sizeBytes: result.sizeInBytes };
   } finally {
+    await gifs.dispose();
     release();
   }
 }

@@ -1,4 +1,4 @@
-import { createGifPreparation } from "./prepare-gifs";
+import { createGifPreparation, gifPrepBucketName } from "./prepare-gifs";
 import { renderDownloadUrl } from "./auth";
 import {
   makeCancelSignal,
@@ -536,7 +536,7 @@ export const makeRenderQueue = ({
     const bitrateArg =
       data.bitrate != null ? (`${data.bitrate}k` as const) : undefined;
 
-    const gifs = createGifPreparation({ s3, bucket: overflowBucketName });
+    const gifs = createGifPreparation({ s3, bucket: gifPrepBucketName(overflowServeUrl, overflowBucketName) });
     try {
       const inputProps = await gifs.prepare(data, () => cancelledOverflowJobIds.has(jobId));
       if (cancelledOverflowJobIds.delete(jobId)) {
