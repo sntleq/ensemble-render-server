@@ -20,6 +20,8 @@ export interface SequenceItemOptions {
   // a read-only snapshot that must never be individually selectable/
   // draggable in the player
   nested?: boolean;
+  // Evaluates the enclosing Scene's volume (0-100) at a scene-local time in ms.
+  sceneVolumeAtMs?: (sceneLocalTimeMs: number) => number;
 }
 
 export const BaseSequence = ({

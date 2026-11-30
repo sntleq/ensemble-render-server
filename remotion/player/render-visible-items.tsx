@@ -5,6 +5,7 @@ import { TransitionSeries, Transitions } from "@designcombo/transitions";
 import { groupTrackItems } from "../utils/track-items";
 import { SequenceItem } from "./sequence-item";
 import { isSceneItem } from "../types/ensemble-scene";
+import { resolveKeyframedItem } from "../utils/keyframes";
 
 export interface RenderVisibleItemsOptions {
   trackItemIds: string[];
@@ -18,6 +19,7 @@ export interface RenderVisibleItemsOptions {
   editableTextId?: string | null;
   visualsActive?: boolean;
   nested?: boolean; // true only when rendering a scene's own nested content
+  sceneVolumeAtMs?: (sceneLocalTimeMs: number) => number;
 }
 
 interface GroupEntry {
@@ -47,7 +49,7 @@ function dropDanglingTransitions(group: GroupEntry[]): GroupEntry[] {
 
 export function RenderVisibleItems({
   trackItemIds, trackItemsMap, transitionsMap, fps, size, frame,
-  handleTextChange, onTextBlur, editableTextId, nested = false, visualsActive = true,
+  handleTextChange, onTextBlur, editableTextId, nested = false, visualsActive = true, sceneVolumeAtMs,
 }: RenderVisibleItemsOptions) {
   const plan = useMemo(() => {
     const groupedItems = groupTrackItems({ trackItemIds, transitionsMap, trackItemsMap });
@@ -118,9 +120,11 @@ export function RenderVisibleItems({
   ].sort((a, b) => a - b);
 
   const renderItem = (id: string, isTransition: boolean, active: boolean) => {
-    const item = trackItemsMap[id];
+    const rawItem = trackItemsMap[id];
+    const item = resolveKeyframedItem(rawItem, frame ?? 0, fps);
     return SequenceItem[item.type](item, {
       fps, size, frame, handleTextChange, onTextBlur, editableTextId, isTransition, nested, visualsActive: active,
+      sceneVolumeAtMs,
     });
   };
 

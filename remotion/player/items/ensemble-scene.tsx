@@ -1,6 +1,6 @@
 // features/editor/player/items/ensemble-scene.tsx
 
-import React, { useMemo } from "react";
+import React, { useCallback } from "react";
 import { AbsoluteFill, useCurrentFrame } from "remotion";
 import { BoxAnim, ContentAnim } from "@designcombo/animations";
 import {
@@ -14,6 +14,8 @@ import { getBackgroundFillStyle } from "../styles";
 import { RenderVisibleItems } from "../render-visible-items";
 import { getAnimations } from "../../utils/get-animations";
 import { calculateFrames } from "../../utils/frames";
+import { evaluateItemPropertyAtTime } from "../../utils/keyframes";
+import type { ITrackItem } from "@designcombo/types";
 
 // opacity is deliberately absent: it's an ICommonDetails field, so the
 // shared container-style path in BaseSequence already applies it. Doing
@@ -96,7 +98,7 @@ export const Scene = ({ item, options }: { item: ISceneTrackItem; options: Seque
                 content={content}
                 visualsActive={options.visualsActive}
                 fps={fps}
-                volume={details.volume}
+                sceneTrackItem={trackItem}
                 outerWidth={details.width}
                 outerHeight={details.height}
               />
@@ -120,14 +122,14 @@ const SceneContentLayer = ({
   content,
   visualsActive,
   fps,
-  volume,
+  sceneTrackItem,
   outerWidth,
   outerHeight
 }: {
   content: SceneRenderContent;
   visualsActive?: boolean;
   fps: number;
-  volume?: number;
+  sceneTrackItem: ITrackItem;
   outerWidth?: number;
   outerHeight?: number;
 }) => {
@@ -139,21 +141,12 @@ const SceneContentLayer = ({
   const scaleX = outerWidth ? outerWidth / nativeWidth : 1;
   const scaleY = outerHeight ? outerHeight / nativeHeight : scaleX;
 
-  // Scene volume is a multiplier over each inner item's own volume, not a
-  // standalone level — same 0-100 scale everything else uses.
-  const sceneVolumeMultiplier = (volume ?? 100) / 100;
-  const trackItemsMap = useMemo(() =>
-    sceneVolumeMultiplier === 1
-      ? content.trackItemsMap
-      : Object.fromEntries(
-        Object.entries(content.trackItemsMap).map(([id, it]) => {
-          const innerVolume = (it as any).details?.volume ?? 100;
-          return [
-            id,
-            { ...it, details: { ...it.details, volume: innerVolume * sceneVolumeMultiplier } },
-          ];
-        }),
-      ), [content.trackItemsMap, sceneVolumeMultiplier]);
+  // Scene volume (static or keyframed) is a multiplier over each inner item's
+  // own volume — evaluated at the scene-local time so fades work across renders.
+  const sceneVolumeAtMs = useCallback(
+    (sceneLocalTimeMs: number) => evaluateItemPropertyAtTime(sceneTrackItem, "volume", sceneLocalTimeMs),
+    [sceneTrackItem]
+  );
 
   return (
     <div
@@ -171,13 +164,14 @@ const SceneContentLayer = ({
       {content.background && <AbsoluteFill style={getBackgroundFillStyle(content.background.value)} />}
       <RenderVisibleItems
         trackItemIds={content.trackItemIds}
-        trackItemsMap={trackItemsMap}
+        trackItemsMap={content.trackItemsMap}
         transitionsMap={content.transitionsMap}
         fps={fps}
         size={content.size!}
         frame={frame}
         nested={true}
         visualsActive={visualsActive}
+        sceneVolumeAtMs={sceneVolumeAtMs}
       />
     </div>
   );

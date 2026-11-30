@@ -4,6 +4,7 @@ import { BoxAnim, ContentAnim, MaskAnim } from "@designcombo/animations";
 import { calculateContainerStyles, calculateMediaStyles } from "../styles";
 import { getAnimations } from "../../utils/get-animations";
 import { calculateFrames } from "../../utils/frames";
+import { evaluateItemPropertyAtTime } from "../../utils/keyframes";
 import { Video as RemotionVideo } from "@remotion/media";
 import { OffthreadVideo, useRemotionEnvironment } from "remotion";
 
@@ -11,7 +12,15 @@ const videoBoxStyle = { width: "100%", height: "100%", display: "block" } as con
 
 // Real component, so the hook lives in its own fiber. Video() below is called
 // as a plain function from renderVisibleItems, so it must not call hooks.
-const VideoMedia = ({ item, fps }: { item: IVideo; fps: number }) => {
+const VideoMedia = ({
+  item,
+  fps,
+  sceneVolumeAtMs,
+}: {
+  item: IVideo;
+  fps: number;
+  sceneVolumeAtMs?: (sceneLocalTimeMs: number) => number;
+}) => {
   // true in Lambda and server renders, false in the editor Player
   const { isRendering } = useRemotionEnvironment();
 
@@ -20,7 +29,12 @@ const VideoMedia = ({ item, fps }: { item: IVideo; fps: number }) => {
   const hasTrimTo = typeof item.trim?.to === "number" && item.trim.to > 0;
   const trimBefore = ((item.trim?.from ?? 0) / 1000) * fps;
   const trimAfter = hasTrimTo ? (item.trim!.to! / 1000) * fps : undefined;
-  const volume = () => (details.volume ?? 100) / 100;
+  const volume = (f: number) => {
+    const localMs = (f / fps) * 1000;
+    const own = evaluateItemPropertyAtTime(item, "volume", localMs) / 100;
+    const parentMult = sceneVolumeAtMs ? sceneVolumeAtMs((item.display?.from ?? 0) + localMs) / 100 : 1;
+    return Math.max(0, Math.min(1, own * parentMult));
+  };
 
   if (isRendering) {
     return (
@@ -93,7 +107,7 @@ export const Video = ({
           frame={frame || 0}
         >
           <div style={calculateMediaStyles(details, crop)}>
-            <VideoMedia item={item} fps={fps} />
+            <VideoMedia item={item} fps={fps} sceneVolumeAtMs={options.sceneVolumeAtMs} />
           </div>
         </MaskAnim>
       </ContentAnim>
