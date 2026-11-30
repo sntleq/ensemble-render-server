@@ -378,9 +378,13 @@ export const makeRenderQueue = ({
 
         await fs.mkdir(framesDir, { recursive: true });
 
-        const totalFrames = composition.durationInFrames || 1;
+        const frameRange = job.data.portfolioFrameRange;
+        const totalFrames = frameRange
+          ? frameRange[1] - frameRange[0] + 1
+          : composition.durationInFrames || 1;
 
         await renderFrames({
+          frameRange,
           serveUrl,
           composition,
           inputProps,
